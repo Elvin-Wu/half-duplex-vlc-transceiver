@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Half Duplex VLC Transceiver</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink: #24282e;
+  --muted: #636a74;
+  --line: #c9cdd3;
+  --blue: #275c99;
+  --mono: "SFMono-Regular", Menlo, Consolas, monospace;
+  font: 14px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: #e9ebee; }
+main { max-width: 1440px; min-height: 100vh; margin: auto; padding: 20px 24px; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 0 0 13px; border-bottom: 1px solid #b9bec6; }
+h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -.025em; }
+h2 { margin: 0; font-size: 14px; font-weight: 650; }
+.tech { font: 11px var(--mono); color: var(--muted); line-height: 1.7; white-space: nowrap; }
+#warning { margin: 12px 0; border: 1px solid #d7b46a; background: #fff6de; color: #6a4811; padding: 9px 12px; }
+.nav { display: flex; gap: 12px; margin: 13px 0 9px; font-size: 12px; }
+a { color: var(--blue); text-decoration: none; }
+a:hover { text-decoration: underline; }
+#panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+#panels.single { grid-template-columns: minmax(0, 1fr); max-width: 980px; }
+.panel { display: grid; grid-template-rows: auto auto minmax(245px, 1fr) auto auto; min-height: clamp(430px, 70vh, 800px); background: #f6f7f8; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
+.panel > div, .panel > form { padding: 9px 11px; }
+.top, .tools, .composer { display: flex; align-items: center; gap: 7px; }
+.top { justify-content: space-between; }
+.top > div { min-width: 0; }
+.device { margin-top: 4px; color: var(--muted); font: 11px var(--mono); overflow-wrap: anywhere; }
+.state { border-top: 1px solid #dfe2e6; color: #344556; font-size: 12px; font-weight: 500; min-height: 33px; background: #e9edf1; }
+.log { background: #20242a; color: #e6e8eb; min-height: 245px; max-height: 65vh; padding: 12px 11px !important; font: 12px/1.6 var(--mono); overflow: auto; display: flex; flex-direction: column; gap: 0; }
+.entry { padding: 7px 0; overflow-wrap: anywhere; border-bottom: 1px solid #343a42; }
+.entry.sent, .entry.received { display: grid; grid-template-columns: 34px minmax(0, 1fr); grid-template-areas: "dir body" "dir meta"; align-items: start; gap: 0 4px; }
+.entry.sent::before, .entry.received::before { grid-area: dir; font-size: 11px; font-weight: bold; }
+.entry.sent::before { content: "TX"; color: #8fb8f4; }
+.entry.received::before { content: "RX"; color: #9dccb0; }
+.entry.sent > span:last-child, .entry.received > span:last-child { grid-area: body; }
+.meta { grid-area: meta; font-size: 11px; color: #aeb6c0; }
+.entry.system { color: #b6c0ce; font-size: 11px; }
+.entry.system::before { content: "LOG  "; color: #8c96a2; }
+.composer { border-bottom: 1px solid #e0e3e6; }
+input, button { font: inherit; border: 1px solid #bfc4ca; border-radius: 3px; padding: 7px 10px; background: #fff; color: var(--ink); }
+input { min-width: 0; flex: 1; height: 34px; font-size: 12px; }
+button { white-space: nowrap; background: #fdfdfd; cursor: pointer; font-size: 12px; line-height: 18px; }
+button:hover:not(:disabled) { background: #edf1f5; }
+button.primary { background: var(--blue); border-color: var(--blue); color: white; }
+button.primary:hover:not(:disabled) { background: #204e84; }
+button:disabled { opacity: .46; cursor: default; }
+button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid #397ac1; outline-offset: 2px; }
+.tools { flex-wrap: wrap; }
+.tools .clear { margin-left: auto; }
+@media (max-width: 760px) {
+  main { padding: 12px; }
+  header { align-items: flex-start; flex-direction: column; gap: 5px; }
+  #panels { grid-template-columns: 1fr; }
+  .panel { min-height: 400px; }
+  .log { max-height: 55vh; }
+}
+</style>
+<main>
+<header><h1>Half Duplex VLC Transceiver</h1><div class="tech">Optical 600 baud / USB 115200 baud</div></header>
+<p id="warning" hidden></p>
+<nav class="nav" aria-label="Node view"><a href="./console.html">Both</a><a href="?node=A">A only</a><a href="?node=B">B only</a></nav>
+<div id="panels"></div>
+</main>
+<!-- Each panel uses its own serial port. -->
+<template id="panel">
+<section class="panel">
+  <div class="top"><div><h2></h2><div class="device">Disconnected</div></div><button class="connect primary" type="button">Connect</button></div>
+  <div class="state" role="status">Disconnected</div>
+  <div class="log" role="log" aria-relevant="additions text"></div>
+  <form class="composer"><input aria-label="Message" maxlength="64" autocomplete="off" placeholder="ASCII message (max 64 characters)"><button class="send primary" type="submit">Send</button></form>
+  <div class="tools"><button class="test" type="button">Send Test Text</button><button class="stats" type="button">Stats</button><button class="clear" type="button">Clear Log</button></div>
+</section>
+</template>
+<script>
+"use strict";
+const query = new URLSearchParams(location.search).get("node");
+const supported = window.isSecureContext && Boolean(navigator.serial);
+const panes = document.querySelector("#panels");
+const usedPorts = new Set();
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+const consoleBaud = 115200;
+let choosing = false;
+
+if (!supported) {
+  const warning = document.querySelector("#warning");
+  warning.hidden = false;
+  warning.textContent = "Web Serial is unavailable. Open this page in desktop Chrome or Edge.";
+}
+
+function printableAscii(value) {
+  return value.replace(/[^ -~]/g, "");
+}
+
+function restrictMessageInput(input) {
+  function filterInsertion(event, text) {
+    if (!event.cancelable || typeof text !== "string") return;
+    const filtered = printableAscii(text);
+    if (filtered === text) return;
+
+    event.preventDefault();
+    const {selectionStart: start, selectionEnd: end} = input;
+    const remaining = input.maxLength - (input.value.length - (end - start));
+    if (filtered && remaining > 0) {
+      input.setRangeText(filtered.slice(0, remaining), start, end, "end");
+    }
+  }
+
+  function cleanValue() {
+    const {value, maxLength, selectionStart, selectionEnd, selectionDirection} = input;
+    const filtered = printableAscii(value).slice(0, maxLength);
+    if (filtered === value) return;
+
+    const start = printableAscii(value.slice(0, selectionStart)).length;
+    const end = printableAscii(value.slice(0, selectionEnd)).length;
+    input.value = filtered;
+    input.setSelectionRange(Math.min(start, filtered.length), Math.min(end, filtered.length), selectionDirection);
+  }
+
+  input.addEventListener("beforeinput", event => {
+    if (!event.isComposing && event.inputType === "insertText") filterInsertion(event, event.data);
+  });
+  input.addEventListener("paste", event => {
+    filterInsertion(event, event.clipboardData?.getData("text/plain"));
+  });
+  // Check edits the browser cannot cancel, including committed IME text.
+  input.addEventListener("input", event => {
+    if (!event.isComposing) cleanValue();
+  });
+  input.addEventListener("compositionend", cleanValue);
+}
+
+function createPanel(name) {
+  const node = document.querySelector("#panel").content.firstElementChild.cloneNode(true);
+  const find = selector => node.querySelector(selector);
+  const device = find(".device"), state = find(".state"), log = find(".log");
+  const connect = find(".connect"), form = find("form"), input = find("input");
+  const send = find(".send"), test = find(".test"), stats = find(".stats");
+  let port = null, reader = null, readerTask = null, writerTask = null;
+  let disconnecting = false, identified = false, pending = null, helloTimer = null;
+  let lineBuffer = "", discardLine = false;
+  find("h2").textContent = "Node " + name;
+  connect.disabled = !supported;
+
+  function controls() {
+    const active = identified && !disconnecting;
+    input.disabled = send.disabled = test.disabled = !active || pending !== null;
+    stats.disabled = !active;
+    connect.textContent = port ? "Disconnect" : "Connect";
+    connect.disabled = !supported || disconnecting;
+  }
+
+  function entry(style, text, label = "") {
+    const item = document.createElement("div");
+    item.className = "entry " + style;
+    if (label) {
+      const meta = document.createElement("span");
+      meta.className = "meta";
+      meta.textContent = label;
+      item.append(meta);
+    }
+    const body = document.createElement("span");
+    body.textContent = text;
+    item.append(body);
+    log.append(item);
+    while (log.children.length > 150) log.firstElementChild.remove();
+    log.scrollTop = log.scrollHeight;
+    return {body, meta: item.querySelector(".meta")};
+  }
+
+  // A serial line carries a device event or a received message.
+  function protocolLine(line) {
+    if (!line) return;
+    const match = /^([A-Z_]+)(?: (.*))?$/.exec(line);
+    if (!match) { entry("system", line); return; }
+    const [, tag, detail = ""] = match;
+    if (tag === "READY") {
+      const ready = /^([0-9A-F]{8}) OLED=([01])$/.exec(detail);
+      if (!ready) { entry("system", line); return; }
+      clearTimeout(helloTimer);
+      if (identified && pending) {
+        pending.bubble.meta.textContent = "Device reset. Delivery unknown.";
+        pending = null;
+      }
+      identified = true;
+      device.textContent = ready[1] + (ready[2] === "1" ? " · OLED connected" : "");
+      state.textContent = "Ready";
+      controls();
+      return;
+    }
+    if (tag === "RX") {
+      const matchRx = /^(\d+) (.*)$/.exec(detail);
+      if (matchRx) entry("received", matchRx[2], "Received · #" + matchRx[1]);
+      return;
+    }
+    if (tag === "STATUS") { entry("system", detail); return; }
+    if (tag === "ERROR") {
+      entry("system", detail);
+      if (pending) { pending.bubble.meta.textContent = "Rejected"; pending = null; }
+      state.textContent = "Device error";
+      controls();
+      return;
+    }
+    if (["QUEUED", "TX", "RETRY", "ACK", "FAILED"].includes(tag)) {
+      const [seq, count] = detail.split(" ");
+      const labels = {QUEUED: "Queued", TX: "Sending", RETRY: "Retry " + count,
+                      ACK: "Delivered", FAILED: "Delivery failed"};
+      state.textContent = labels[tag] + " · #" + seq;
+      if (pending && (pending.seq === null || pending.seq === seq)) {
+        pending.seq = seq;
+        pending.bubble.meta.textContent = state.textContent;
+        if (tag === "ACK" || tag === "FAILED") pending = null;
+      } else {
+        entry("system", state.textContent);
+      }
+      controls();
+      return;
+    }
+    entry("system", line);
+  }
+
+  // A serial read can end in the middle of a line.
+  function appendSerial(bytes) {
+    for (const ch of decoder.decode(bytes)) {
+      if (ch === "\n") {
+        if (!discardLine) protocolLine(lineBuffer.replace(/\r$/, ""));
+        lineBuffer = "";
+        discardLine = false;
+      } else if (!discardLine) {
+        if (lineBuffer.length >= 512) {
+          lineBuffer = "";
+          discardLine = true;
+        } else {
+          lineBuffer += ch;
+        }
+      }
+    }
+  }
+
+  function write(line) {
+    if (!port?.writable || disconnecting) return Promise.reject(new Error("Serial port disconnected"));
+    if (writerTask) return Promise.reject(new Error("Serial write in progress"));
+    const writer = port.writable.getWriter();
+    writerTask = (async () => {
+      try { await writer.write(encoder.encode(line + "\n")); }
+      finally { writer.releaseLock(); writerTask = null; }
+    })();
+    return writerTask;
+  }
+
+  async function disconnect(reason = "Disconnected") {
+    if (!port || disconnecting) return;
+    disconnecting = true;
+    controls();
+    const closing = port;
+    clearTimeout(helloTimer);
+    try { await reader?.cancel(); } catch {}
+    try { await readerTask; } catch {}
+    try { await writerTask; } catch {}
+    try { await closing.close(); } catch {}
+    usedPorts.delete(closing);
+    port = reader = readerTask = null;
+    identified = false;
+    lineBuffer = "";
+    discardLine = false;
+    if (pending) {
+      pending.bubble.meta.textContent = "Disconnected. Delivery unknown.";
+      pending = null;
+    }
+    device.textContent = "Disconnected";
+    state.textContent = reason;
+    disconnecting = false;
+    controls();
+  }
+
+  function beginRead() {
+    reader = port.readable.getReader();
+    const activeReader = reader;
+    readerTask = (async () => {
+      try {
+        for (;;) {
+          const {value, done} = await activeReader.read();
+          if (done) break;
+          appendSerial(value);
+        }
+      } catch (error) {
+        if (!disconnecting) entry("system", "Serial read error: " + error.message);
+      } finally {
+        activeReader.releaseLock();
+        reader = null;
+        if (!disconnecting) setTimeout(() => { void disconnect("Serial port disconnected"); }, 0);
+      }
+    })();
+  }
+
+  connect.addEventListener("click", async () => {
+    if (port) { await disconnect(); return; }
+    if (!supported || choosing) return;
+    choosing = true;
+    connect.disabled = true;
+    try {
+      const selected = await navigator.serial.requestPort();
+      if (usedPorts.has(selected)) throw new Error("This port is already in use by the other node.");
+      await selected.open({baudRate: consoleBaud, dataBits: 8, stopBits: 1, parity: "none"});
+      usedPorts.add(selected);
+      port = selected;
+      state.textContent = "Waiting for device";
+      beginRead();
+      await write(":id");
+      if (!identified) helloTimer = setTimeout(() => {
+        if (port && !identified) state.textContent = "No response. Press RESET or check the firmware and port.";
+      }, 1200);
+    } catch (error) {
+      if (port) await disconnect("Connection lost");
+      if (error.name !== "NotFoundError") entry("system", "Connection failed: " + error.message);
+    } finally {
+      choosing = false;
+      controls();
+    }
+  });
+
+  async function submit(value) {
+    if (!identified || pending) return;
+    const bubble = entry("sent", value, "Waiting for device");
+    pending = {bubble, seq: null};
+    controls();
+    try { await write(":send " + value); }
+    catch (error) {
+      bubble.meta.textContent = "Serial write failed";
+      entry("system", error.message);
+      pending = null;
+      controls();
+    }
+  }
+
+  restrictMessageInput(input);
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const value = input.value;
+    if (!value.trim() || value.length > input.maxLength || printableAscii(value) !== value) {
+      state.textContent = "Enter 1–64 printable ASCII characters.";
+      return;
+    }
+    if (pending || !identified) return;
+    input.value = "";
+    void submit(value);
+  });
+  // Send the preset through the same path as typed messages.
+  test.addEventListener("click", () => { void submit("00 / 55 / FF"); });
+  stats.addEventListener("click", () => {
+    void write(":status").catch(error => { entry("system", error.message); });
+  });
+  find(".clear").addEventListener("click", () => {
+    if (pending) {
+      const item = pending.bubble.body.parentElement;
+      log.replaceChildren(item);
+    } else {
+      log.replaceChildren();
+    }
+  });
+  if (supported) navigator.serial.addEventListener("disconnect", event => {
+    if (event.target === port || event.port === port) void disconnect("USB disconnected");
+  });
+  controls();
+  return node;
+}
+
+if (query === "A" || query === "B") {
+  panes.classList.add("single");
+  panes.append(createPanel(query));
+} else {
+  panes.append(createPanel("A"), createPanel("B"));
+}
+</script>
+</html>
