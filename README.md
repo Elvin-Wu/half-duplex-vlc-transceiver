@@ -127,7 +127,7 @@ The firmware tests cover CRC checks, bidirectional data, retries, and duplicate 
 
 ## License
 
-Original project materials are available under the [MIT License](https://opensource.org/license/mit).
+Original project materials are available under the [MIT License](LICENSE).
 
 ## Acknowledgments
 
